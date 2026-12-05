@@ -2,29 +2,52 @@
 
 import time
 import requests
-from typing import Dict, Any, Tuple
+from enum import StrEnum
+from typing import Dict, Any, Optional, Tuple
 from datetime import datetime, timedelta
 from langchain_core.tools import tool
 from config.settings import get_settings
 from config.logger import get_logger
-from enum import StrEnum
-from typing import Optional
 
 logger = get_logger(__name__)
 
 
-# Region coordinates (India)
-REGIONS = {
-    "north": (28.7041, 77.1025),    # Delhi
-    "south": (13.0827, 80.2707),    # Chennai
-    "east": (22.5726, 88.3639),     # Kolkata
-    "west": (19.0760, 72.8777),     # Mumbai
-    "central": (23.2599, 77.4126)   # Bhopal
-}
+class Region(StrEnum):
+    """India regions Inventra knows, each pinned to a reference city's coordinates.
+
+    StrEnum: Region.NORTH == "north", and f"{Region.NORTH}" prints "north",
+    so members drop straight into SQL params, JSON and prompts.
+    """
+    lat: float
+    lon: float
+
+    NORTH = "north", 28.7041, 77.1025      # Delhi
+    SOUTH = "south", 13.0827, 80.2707      # Chennai
+    EAST = "east", 22.5726, 88.3639        # Kolkata
+    WEST = "west", 19.0760, 72.8777        # Mumbai
+    CENTRAL = "central", 23.2599, 77.4126  # Bhopal
+
+    def __new__(cls, value: str, lat: float, lon: float) -> "Region":
+        # Each member is the string `value`, with lat/lon attached as attributes.
+        obj = str.__new__(cls, value)
+        obj._value_ = value
+        obj.lat, obj.lon = lat, lon
+        return obj
+
+    @classmethod
+    def parse(cls, name: Optional[str]) -> "Region":
+        """'North ' / 'north' / Region.NORTH -> Region.NORTH. Unknown or empty -> CENTRAL."""
+        if not name:
+            return cls.CENTRAL
+        try:
+            return cls(name.strip().lower())
+        except ValueError:
+            logger.warning(f"Unknown region {name!r}, using central")
+            return cls.CENTRAL
 
 
 # ponytail: in-process dict cache, swap for Redis if running multiple workers
-_CACHE: Dict[Tuple[str, int], Tuple[float, Dict[str, Any]]] = {}
+_CACHE: Dict[Tuple[Region, int], Tuple[float, Dict[str, Any]]] = {}
 
 
 def classify_weather_risk(day: Dict[str, Any]) -> Dict[str, str]:
@@ -47,7 +70,8 @@ def classify_weather_risk(day: Dict[str, Any]) -> Dict[str, str]:
 
 def get_weather_forecast(region: str, days: int = 5) -> Dict[str, Any]:
     """Cached wrapper (TTL = settings.weather_cache_ttl) around the API fetch."""
-    key = (region.lower(), days)
+    region = Region.parse(region)
+    key = (region, days)
     hit = _CACHE.get(key)
     if hit and time.time() - hit[0] < get_settings().weather_cache_ttl:
         return hit[1]
@@ -59,19 +83,19 @@ def get_weather_forecast(region: str, days: int = 5) -> Dict[str, Any]:
     return result
 
 
-def _fetch_weather_forecast(region: str, days: int = 5) -> Dict[str, Any]:
+def _fetch_weather_forecast(region: Region, days: int = 5) -> Dict[str, Any]:
     """
     Get weather forecast for a region.
 
     Args:
-        region: Region name (north/south/east/west/central)
+        region: Region member (already parsed by get_weather_forecast)
         days: Number of forecast days (max 5)
 
     Returns:
         Dict with forecast data
     """
     settings = get_settings()
-    lat, lon = REGIONS.get(region.lower(), REGIONS["central"])
+    lat, lon = region.lat, region.lon
 
     try:
         # Call OpenWeatherMap API
